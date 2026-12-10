@@ -480,3 +480,6 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+# Source folders named Log hold input-log code, not log output
+!src/**/Log/
