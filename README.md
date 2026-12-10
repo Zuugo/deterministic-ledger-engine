@@ -11,7 +11,7 @@ executed deterministically. The earlier Python version is preserved at the
 ## Status
 
 - [x] Solution structure (Domain, Application, Infrastructure, Api)
-- [ ] Domain: money, transactions, versioned rules, deterministic executor
+- [x] Domain: money, transactions, versioned rules, deterministic executor
 - [ ] Application: sequencing, execution and replay use cases
 - [ ] Infrastructure: input log and snapshot storage
 - [ ] Api: HTTP endpoints
