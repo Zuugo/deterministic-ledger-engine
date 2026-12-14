@@ -1,0 +1,181 @@
+# Deterministic Ledger Engine: Architecture
+
+This document is the specification for the engine's single-partition core.
+Distribution (consensus, partitions, cross-partition transactions) is designed
+on top of this core and is listed under [Not yet designed](#not-yet-designed).
+
+## Core idea
+
+The engine follows a Calvin-style model: **order first, then execute
+deterministically.**
+
+1. Every accepted request is appended to an **input log**. Its position in the
+   log is its authoritative order.
+2. A **deterministic executor** applies log entries one at a time, in position
+   order. The same log, run under the same rules, always produces the same
+   state and the same outcomes on every replica.
+
+Because outcomes follow from the log, a transaction that is in the input log
+never has an UNKNOWN outcome inside the system.
+
+## The three records
+
+| Record | Authoritative? | Contains |
+|---|---|---|
+| Input log | Yes, for order | Every sequenced input, including ones that will be rejected, and rule upgrades |
+| Ledger history | Derived from the input log | Only successful state changes (postings) |
+| Processing history | No, descriptive only | Lifecycle events: received, format-rejected, retried, acknowledged |
+
+```
+request → format validation ─ invalid → processing history only (never sequenced)
+                            └ valid   → input log (authoritative order)
+                                          → deterministic execution
+                                               ├ success  → ledger history
+                                               └ rejected → recorded outcome, no ledger entry
+```
+
+Processing history never overrides the input log or the ledger.
+
+## Invariants
+
+1. The input log is the source of truth for order; ledger state is a
+   deterministic function of it.
+2. Sequenced inputs are never removed. A rejected input stays in the log with
+   its rejection as its outcome.
+3. A transaction ID maps to at most one authoritative outcome.
+4. Replay executes log entries again under the rules in force at their
+   position; it never treats them as new transactions.
+5. Money is conserved: postings always balance, so the sum of all balances in
+   a currency is zero.
+6. Execution never reads the wall clock, generates random values, iterates
+   unordered collections, or calls external systems.
+
+## Determinism rules
+
+- **Time:** the sequencer stamps each entry with a log timestamp (Unix
+  milliseconds) that never decreases. Execution only ever uses that value.
+- **Ordering:** any collection that is iterated or serialized is sorted first
+  (ordinal string comparison).
+- **Money:** integer minor units only (see [Money](#money)).
+- **Rules:** business rules are versioned (see [Rule versions](#rule-versions)).
+
+## Commit and acknowledgement
+
+The commit point is the **durable append to the input log**. A client may be
+told "succeeded" once:
+
+1. the input is durably in the input log, and
+2. the executor has produced a success outcome for it.
+
+Ledger history and snapshots are derived output. They do not need to be on
+disk before acknowledging, because replay reproduces them. One durable write
+per transaction allows group commit (one fsync covering a batch of inputs).
+
+A client may also be told "accepted at position N" as soon as step 1 holds,
+but not "succeeded".
+
+In the distributed version, "durable" means replicated to a quorum.
+
+## Transaction identity and duplicates
+
+- Clients supply a transaction ID and a creation time with every request.
+- The **executor's** duplicate check is authoritative, because it runs in log
+  order and cannot race. The API may pre-check to keep obvious retries out of
+  the log, but that check is only an optimization.
+- A duplicate (same ID, same contents) produces no new ledger entry and
+  returns the original outcome, including an original rejection. To try again
+  after a rejection, a client uses a new ID.
+- The same ID with **different contents** is rejected as a conflict.
+
+### ID window
+
+IDs are remembered for a bounded window measured in log time, not any
+replica's clock:
+
+- An input created before `log timestamp - window` is rejected as **expired**.
+- An input created after `log timestamp + max clock skew` is rejected as
+  **created in the future**.
+- An ID is forgotten once `created at + window` is behind the log timestamp.
+
+Every copy of a transaction is therefore either still remembered or rejected
+as expired. The window length is part of the API contract: clients must finish
+retrying within it.
+
+## Ordering between a client's transactions
+
+There are no per-sender nonces. The log provides the order and the ID window
+catches duplicates. When a client needs one transaction to follow another
+(for example, top up then buy), it waits for the first acknowledgement before
+sending the second. An optional `depends_on` field that rejects (never
+buffers) can be added later if a real use case needs it.
+
+## Rule versions
+
+- Each rule set has a version. Window length, clock skew and rounding rules
+  belong to the rule set, because changing them changes outcomes.
+- A rule change is itself a log entry (`UpgradeRules`). Every replica switches
+  at exactly that position, regardless of when the new code was deployed.
+- Older rule sets stay in the codebase until a verified snapshot after the
+  upgrade exists and the older log has been archived.
+
+## Money
+
+- Stored and hashed as **integer minor units** (`long`) plus a currency code.
+  The currency defines the number of decimal places (USD 2, JPY 0, KWD 3).
+- `decimal` is only used inside calculations (fees, percentages, FX), followed
+  by one explicit, versioned rounding rule back to minor units.
+- Arithmetic is overflow-checked and never mixes currencies.
+
+## Snapshots and recovery
+
+A snapshot at log position N contains:
+
+| Item | Why |
+|---|---|
+| Balances | State to resume from |
+| Position N | Where replay continues |
+| ID window | Duplicate detection across the restart |
+| Active rule version | Correct rules from N + 1, even if earlier log is archived |
+| Hash of the log up to N | Proves the snapshot belongs to this log |
+
+It never contains processing history, which is descriptive and differs between
+replicas. Two replicas at the same position must produce byte-identical
+snapshots, so snapshot hashes can be compared to detect divergence.
+
+Snapshots are written atomically: temp file, fsync, rename, fsync directory.
+If the newest snapshot fails verification, recovery falls back to the previous
+one.
+
+Recovery: load the newest valid snapshot, then replay the input log from
+N + 1.
+
+## Layering (Clean Architecture)
+
+Dependencies point inward only, enforced by project references.
+
+| Project | Responsibility | Depends on |
+|---|---|---|
+| `Ledger.Domain` | Money, transactions, ledger state, rule sets, deterministic executor | nothing |
+| `Ledger.Application` | Use cases (submit, sequence, execute, replay) and ports such as `IInputLog` and `ISnapshotStore` | Domain |
+| `Ledger.Infrastructure` | Input log file, snapshot store, database adapters | Application, Domain |
+| `Ledger.Api` | HTTP endpoints | Application, Infrastructure |
+
+Storage ports describe what the storage is (an append-only log, snapshots),
+not generic repositories. The Application layer owns the commit rule even
+though the file I/O lives in Infrastructure.
+
+## Decisions made during implementation (to review)
+
+- **World account.** Money enters and leaves through `@world`, the only
+  account allowed to go negative under rule set v1. This replaces the old
+  `SYSTEM` sender and keeps the conservation invariant.
+- **Rejection codes.** Execution rejections are explicit codes (for example
+  `InsufficientFunds`, `Expired`, `Conflict`) rather than free text.
+
+## Not yet designed
+
+- Consensus protocol and leader terms for the input log
+- Partitioning by state ownership and cross-partition transactions
+- External side effects (payment providers, notifications)
+- Log archiving and compaction
+- Formal invariants and property-based tests across failures

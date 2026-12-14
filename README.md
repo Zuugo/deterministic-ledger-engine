@@ -1,75 +1,50 @@
-Deterministic Ledger Engine
+# Deterministic Ledger Engine
 
-A backend-focused transaction processing engine designed to simulate financial-grade systems with strong guarantees
-around consistency, recovery and correctness.
+A transaction ledger built around one guarantee: the same ordered input
+always produces the same state, on every replica, after any crash.
 
----
+The engine is being rebuilt in C# (.NET 10) using Clean Architecture and a
+Calvin-style design: requests are ordered in a durable input log first, then
+executed deterministically. The earlier Python version is preserved at the
+`python-final` tag.
 
-Features
+## Status
 
-    - Deterministic transaction execution
-    - Nonce-based ordering system
-    - Idempotent processing (safe retries)
-    - Write-Ahead Log (journal)
-    - Snapshot based recovery
-    - Crash recovery support
-    - Concurrency safe processing
-    - Comprehensive test suite
+- [x] Solution structure (Domain, Application, Infrastructure, Api)
+- [x] Domain: money, transactions, versioned rules, deterministic executor
+- [ ] Application: sequencing, execution and replay use cases
+- [ ] Infrastructure: input log and snapshot storage
+- [ ] Api: HTTP endpoints
+- [ ] Distribution: consensus and partitions
 
-Why This Project?
+## Design
 
-This project demonstrates how real-world financial systems handle:
+See [docs/architecture.md](docs/architecture.md).
 
-    - Transaction ordering
-    - Fault tolerance
-    - Data recovery
-    - System consistency under failure
-    - Concurrent processing
+## Build and test
 
-Architecture
+Requires the .NET 10 SDK.
 
-See architecture.md for full system design
+```
+dotnet build
+dotnet test
+```
 
-Testing
+## Structure
 
-The system includes a robust test suite covering:
+```
+src/
+  Ledger.Domain/          core model and deterministic executor (no dependencies)
+  Ledger.Application/     use cases and storage ports
+  Ledger.Infrastructure/  storage adapters
+  Ledger.Api/             HTTP endpoints
+tests/
+  Ledger.Domain.Tests/
+docs/
+  architecture.md
+```
 
-    - Recovery after crash
-    - Duplicate transaction handling
-    - Out of order transaction buffering
-    - Snapshot consistency
-    - Concurrency safety
-    - Journal corruption handling
+## Author
 
-Run tests:
-
-    pytest
-
-Example Usage
-
-    python -m examples.simulation
-
-Tech Stack
-
-    - Python 3.12
-    - pytest
-    - File-based persistence (JSON, WAL)
-
----
-
-Focus
-
-This project focuses strictly on backend/system design and intentionally excludes frontend components.
-
-Future Work
-
-    - API integration (Django)
-    - Distribution transaction processing
-    - Queue-based architecture
-    - ML-based anomally
-
----
-
-Author
-
-Backend-focused engineer building systems with strong guarantees around correctness and reliability.
+Backend-focused engineer building systems with strong guarantees around
+correctness and reliability.
