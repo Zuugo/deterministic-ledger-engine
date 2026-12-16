@@ -1,0 +1,71 @@
+using Ledger.Application.Ports;
+using Ledger.Domain.Log;
+
+namespace Ledger.Application.Tests.Fakes;
+
+internal sealed class InMemoryInputLog : IInputLog
+{
+    private readonly Lock _lock = new();
+    private readonly List<LogEntry> _entries = [];
+    private readonly List<long> _readFromCalls = [];
+
+    /// <summary>When set, each append waits for a release, like a slow disk.</summary>
+    public SemaphoreSlim? AppendGate { get; set; }
+
+    /// <summary>When true, the next append throws, like a failed fsync.</summary>
+    public bool FailNextAppend { get; set; }
+
+    public IReadOnlyList<LogEntry> Entries
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return [.. _entries];
+            }
+        }
+    }
+
+    public IReadOnlyList<long> ReadFromCalls
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return [.. _readFromCalls];
+            }
+        }
+    }
+
+    public void Append(IReadOnlyList<LogEntry> block)
+    {
+        AppendGate?.Wait();
+        if (FailNextAppend)
+        {
+            FailNextAppend = false;
+            throw new IOException("Simulated fsync failure.");
+        }
+
+        lock (_lock)
+        {
+            _entries.AddRange(block);
+        }
+    }
+
+    public IEnumerable<LogEntry> ReadFrom(long fromPosition)
+    {
+        lock (_lock)
+        {
+            _readFromCalls.Add(fromPosition);
+            return [.. _entries.Where(e => e.Position >= fromPosition)];
+        }
+    }
+
+    public string? ChainHashAt(long position)
+    {
+        lock (_lock)
+        {
+            return position >= 1 && position <= _entries.Count ? $"hash-{position}" : null;
+        }
+    }
+}
