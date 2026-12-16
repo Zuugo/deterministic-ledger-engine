@@ -29,6 +29,43 @@ public sealed class LedgerState : IBalanceReader
 
     public static LedgerState Genesis() => new(RuleSetRegistry.GenesisVersion);
 
+    /// <summary>
+    /// Rebuilds the state captured in a snapshot taken right after <paramref name="lastPosition"/>.
+    /// Replay then continues from <paramref name="lastPosition"/> + 1.
+    /// </summary>
+    public static LedgerState Restore(
+        long lastPosition,
+        long lastTimestampMs,
+        int ruleVersion,
+        IEnumerable<(AccountId Account, Money Balance)> balances,
+        IEnumerable<IdWindow.Entry> idWindow)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(lastPosition);
+        ArgumentOutOfRangeException.ThrowIfNegative(lastTimestampMs);
+        ArgumentNullException.ThrowIfNull(balances);
+        ArgumentNullException.ThrowIfNull(idWindow);
+
+        var state = new LedgerState(ruleVersion);
+        state.Advance(lastPosition, lastTimestampMs);
+
+        foreach (var (account, balance) in balances)
+        {
+            if (!state.BalanceOf(account, balance.Currency).IsZero)
+            {
+                throw new ArgumentException($"Balance for {account} in {balance.Currency} appears twice.", nameof(balances));
+            }
+
+            state.SetBalance(account, balance.Currency, balance.Minor);
+        }
+
+        foreach (var entry in idWindow)
+        {
+            state.IdWindow.Remember(entry.Command, entry.Outcome, entry.ExpiresAtMs);
+        }
+
+        return state;
+    }
+
     public Money BalanceOf(AccountId account, Currency currency)
     {
         ArgumentNullException.ThrowIfNull(account);
