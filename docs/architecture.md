@@ -149,6 +149,43 @@ one.
 Recovery: load the newest valid snapshot, then replay the input log from
 N + 1.
 
+## Engine pipeline
+
+```
+requests → writer loop ──block──→ input log (one fsync per block)
+                 │
+                 └──block──→ executor loop ──→ publisher loop ──→ replies, outcome store, snapshots
+                                                    ▲
+                                    waits until the block is durable
+```
+
+- **One executor.** A single loop owns the deterministic executor and applies
+  entries strictly in log order, like a blockchain node running each block's
+  transactions one after another.
+- **Blocks.** The writer loop groups waiting requests into a block, gives each
+  entry its position and the block one timestamp (never earlier than the
+  previous block's), and appends the whole block with one fsync.
+- **Execute ahead, publish after.** The executor may run a block while it is
+  still being written. Nothing derived from a block (replies, outcome store,
+  snapshots) is released until the block is durable.
+- **Write failure stops the engine.** If an append fails, the executor's
+  memory may include entries that are not on disk, and retrying an fsync can
+  falsely report success. The engine stops; restarting recovers from the
+  snapshot and the log.
+- **Replies.** A submit waits up to 2 seconds. It returns the outcome, or
+  `Accepted` (durable at position N, outcome not published yet), or `Pending`
+  (not durable yet). Clients then check by transaction ID, or retry with the
+  same ID.
+- **Status lookup.** In-flight requests are answered from memory; finished
+  ones from the outcome store, which keeps the outcome each ID is bound to.
+- **Snapshots.** The executor copies its state between two entries at every
+  snapshot interval. A background task saves the copy, with the log's hash at
+  that position, once that position is durable.
+
+Rule that follows from execute-ahead: **derived output is only written for
+durable positions.** Otherwise a crash could leave an outcome or snapshot
+describing an entry the log never kept.
+
 ## Layering (Clean Architecture)
 
 Dependencies point inward only, enforced by project references.
@@ -156,7 +193,7 @@ Dependencies point inward only, enforced by project references.
 | Project | Responsibility | Depends on |
 |---|---|---|
 | `Ledger.Domain` | Money, transactions, ledger state, rule sets, deterministic executor | nothing |
-| `Ledger.Application` | Use cases (submit, sequence, execute, replay) and ports such as `IInputLog` and `ISnapshotStore` | Domain |
+| `Ledger.Application` | The engine pipeline (sequence, execute, publish, recover) and ports: `IInputLog`, `ISnapshotStore`, `IOutcomeStore`, `IClock` | Domain |
 | `Ledger.Infrastructure` | Input log file, snapshot store, database adapters | Application, Domain |
 | `Ledger.Api` | HTTP endpoints | Application, Infrastructure |
 
@@ -174,6 +211,7 @@ though the file I/O lives in Infrastructure.
 
 ## Not yet designed
 
+- Balance reads: which state a read sees (executed, durable, or replicated)
 - Consensus protocol and leader terms for the input log
 - Partitioning by state ownership and cross-partition transactions
 - External side effects (payment providers, notifications)
