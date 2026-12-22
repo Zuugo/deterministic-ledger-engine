@@ -186,6 +186,23 @@ Rule that follows from execute-ahead: **derived output is only written for
 durable positions.** Otherwise a crash could leave an outcome or snapshot
 describing an entry the log never kept.
 
+## Balance reads
+
+- **Reads see only durable state.** Balances come from a separate view kept by
+  the publisher, never from the executor, whose memory runs ahead of the disk.
+- **Each view is complete and never changes.** The publisher applies a durable
+  block to a copy and swaps the new view in with one reference write. A reader
+  sees a whole block's changes or none of them, so money never appears missing
+  mid-transfer. Read several accounts from the same view for a consistent
+  picture.
+- **Every view carries its position.** "Balances as of position N."
+- **Read your own writes.** The new view is swapped in before replies are
+  sent, so a client told "succeeded" always sees its transfer.
+- The view uses `ImmutableDictionary`, so each new version shares unchanged
+  balances with the previous one instead of copying them.
+
+In the distributed version, "durable" becomes "replicated to a quorum".
+
 ## Layering (Clean Architecture)
 
 Dependencies point inward only, enforced by project references.
@@ -211,7 +228,6 @@ though the file I/O lives in Infrastructure.
 
 ## Not yet designed
 
-- Balance reads: which state a read sees (executed, durable, or replicated)
 - Consensus protocol and leader terms for the input log
 - Partitioning by state ownership and cross-partition transactions
 - External side effects (payment providers, notifications)
