@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Threading.Channels;
 using Ledger.Application.Ports;
+using Ledger.Application.Reads;
 using Ledger.Application.Snapshots;
 using Ledger.Domain.Execution;
 using Ledger.Domain.Log;
@@ -16,7 +17,7 @@ namespace Ledger.Application.Engine;
 /// timestamp, and appends the block to the log with one durable write.</item>
 /// <item>The executor loop is the only owner of the deterministic executor. It may run a block
 /// while the block is still being written.</item>
-/// <item>The publisher loop releases outcomes, replies and snapshots only once their block is durable.</item>
+/// <item>The publisher loop releases the balance view, outcomes, replies and snapshots only once their block is durable.</item>
 /// </list>
 /// If a write fails or execution halts, the engine stops; restarting recovers from the log.
 /// </summary>
@@ -40,6 +41,7 @@ public sealed class LedgerEngine : IAsyncDisposable
     private readonly Lock _faultLock = new();
 
     private DeterministicExecutor? _executor;
+    private BalanceView? _balances;
     private Task _loops = Task.CompletedTask;
     private Task _snapshotSave = Task.CompletedTask;
     private EngineFaultedException? _fault;
@@ -76,6 +78,13 @@ public sealed class LedgerEngine : IAsyncDisposable
             new BoundedChannelOptions(_options.QueueCapacity) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
     }
 
+    /// <summary>
+    /// Balances as of the last durable position. Read several accounts from the same
+    /// view to get a consistent picture; a newer view replaces it as blocks become durable.
+    /// </summary>
+    public BalanceView Balances =>
+        Volatile.Read(ref _balances) ?? throw new InvalidOperationException("Start the engine before reading balances.");
+
     /// <summary>Why the engine stopped, or null while it is healthy.</summary>
     public EngineFaultedException? Fault => Volatile.Read(ref _fault);
 
@@ -98,6 +107,8 @@ public sealed class LedgerEngine : IAsyncDisposable
             RecordIfBound(entry, _executor.Apply(entry));
         }
 
+        // Everything replayed came from the log, so all of it is durable.
+        Volatile.Write(ref _balances, BalanceView.Of(_executor.State));
         _nextPosition = _executor.State.LastPosition + 1;
         _lastTimestampMs = _executor.State.LastTimestampMs;
         _loops = Task.WhenAll(Task.Run(WriteLoopAsync), Task.Run(ExecuteLoopAsync), Task.Run(PublishLoopAsync));
@@ -290,6 +301,9 @@ public sealed class LedgerEngine : IAsyncDisposable
             {
                 // Nothing derived from a block is released until the block is on disk.
                 await block.Durable.Task.ConfigureAwait(false);
+
+                // Swap in the new view before replying, so a client told "succeeded" always sees its transfer.
+                Volatile.Write(ref _balances, _balances!.With(block.Entries[^1].Position, block.Outcomes));
 
                 for (var i = 0; i < block.Entries.Count; i++)
                 {

@@ -12,6 +12,9 @@ internal sealed class InMemoryInputLog : IInputLog
     /// <summary>When set, each append waits for a release, like a slow disk.</summary>
     public SemaphoreSlim? AppendGate { get; set; }
 
+    /// <summary>Time each append takes, like a real fsync.</summary>
+    public TimeSpan AppendDelay { get; set; }
+
     /// <summary>When true, the next append throws, like a failed fsync.</summary>
     public bool FailNextAppend { get; set; }
 
@@ -40,6 +43,11 @@ internal sealed class InMemoryInputLog : IInputLog
     public void Append(IReadOnlyList<LogEntry> block)
     {
         AppendGate?.Wait();
+        if (AppendDelay > TimeSpan.Zero)
+        {
+            Thread.Sleep(AppendDelay);
+        }
+
         if (FailNextAppend)
         {
             FailNextAppend = false;
