@@ -203,6 +203,61 @@ describing an entry the log never kept.
 
 In the distributed version, "durable" becomes "replicated to a quorum".
 
+## Storage
+
+### Input log files
+
+- The log is a folder of **segment files**, each up to 64 MB, named by the
+  position of their first entry (`00000000000000000001.seg`). A block never
+  spans two segments. Old segments can be archived once a snapshot covers
+  them.
+- Each block is written and synced as one **sealed unit**:
+
+```
+"LBLK" | format version | hash algorithm | entry count | payload length
+payload: per entry { length | entry bytes | chain hash }
+checksum: SHA-256 of everything above
+```
+
+- **Hash chain.** Each entry's chain hash is SHA-256 of the previous entry's
+  chain hash plus the entry's exact stored bytes. Every block records which
+  hash algorithm it uses, so a future switch (for example to SHA-3) can happen
+  at a set position, like a rule upgrade.
+- **Damage rule on open.** A power cut can only tear the last block, because
+  block N + 1 is never written before block N is durable.
+  - A torn block at the very end of the log is cut off, and the engine
+    carries on. Nothing in it was ever published.
+  - A damaged block with an intact block after it, or damage in an older
+    segment, stops the engine with `LogCorruptedException`.
+- The hash chain only proves history was not edited if the latest hash also
+  lives somewhere an attacker cannot change (other replicas, an auditor).
+
+### Encoding
+
+One binary format for everything stored: fixed-width little-endian numbers,
+length-prefixed UTF-8 strings, integer minor units. The same data always
+produces the same bytes. Rejection codes are stored as numbers and must never
+be renumbered.
+
+### Snapshot files
+
+`<position>.snap` files: "LSNP", a format version, the snapshot in canonical
+order, then a SHA-256 checksum. Saved atomically (temp file, sync, rename,
+sync folder). A damaged snapshot is skipped in favour of an older one.
+
+### Outcome store
+
+A single SQLite file with full sync on every commit and one transaction per
+block. It records how far it has got ("recorded through position P"). A
+snapshot ahead of the outcome store is not used, so a lost or deleted outcome
+store is rebuilt by replaying the log.
+
+### Syncing to disk
+
+On macOS a plain `fsync` only reaches the drive's own cache, so the engine
+uses `F_FULLFSYNC` there (and SQLite's `fullfsync`). New and renamed files
+also sync their folder, so the file itself survives a power cut.
+
 ## Layering (Clean Architecture)
 
 Dependencies point inward only, enforced by project references.
@@ -211,7 +266,7 @@ Dependencies point inward only, enforced by project references.
 |---|---|---|
 | `Ledger.Domain` | Money, transactions, ledger state, rule sets, deterministic executor | nothing |
 | `Ledger.Application` | The engine pipeline (sequence, execute, publish, recover) and ports: `IInputLog`, `ISnapshotStore`, `IOutcomeStore`, `IClock` | Domain |
-| `Ledger.Infrastructure` | Input log file, snapshot store, database adapters | Application, Domain |
+| `Ledger.Infrastructure` | Segmented input log files, snapshot files, SQLite outcome store, system clock | Application, Domain |
 | `Ledger.Api` | HTTP endpoints | Application, Infrastructure |
 
 Storage ports describe what the storage is (an append-only log, snapshots),
@@ -231,5 +286,5 @@ though the file I/O lives in Infrastructure.
 - Consensus protocol and leader terms for the input log
 - Partitioning by state ownership and cross-partition transactions
 - External side effects (payment providers, notifications)
-- Log archiving and compaction
+- Log archiving: moving old segments out once a snapshot covers them
 - Formal invariants and property-based tests across failures
