@@ -11,11 +11,18 @@ namespace Ledger.Application.Ports;
 /// </summary>
 public interface IOutcomeStore
 {
+    /// <summary>The highest log position whose bindings have been recorded; 0 if none.</summary>
+    long RecordedThrough { get; }
+
     /// <summary>
-    /// Records a binding. Keeps the outcome with the highest position, so
-    /// recording the same entry again during replay changes nothing.
+    /// Records the bindings for every position up to <paramref name="throughPosition"/> in one
+    /// write, and raises <see cref="RecordedThrough"/> to it. For each ID it keeps the outcome with
+    /// the highest position, so recording the same entries again during replay changes nothing.
     /// </summary>
-    void Record(TransactionId transactionId, Outcome outcome);
+    void Record(long throughPosition, IReadOnlyList<OutcomeBinding> bindings);
 
     bool TryGet(TransactionId transactionId, [MaybeNullWhen(false)] out Outcome outcome);
 }
+
+/// <summary>A transaction ID and the outcome it is bound to.</summary>
+public sealed record OutcomeBinding(TransactionId TransactionId, Outcome Outcome);

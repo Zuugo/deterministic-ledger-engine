@@ -49,6 +49,8 @@ public sealed class LedgerEngine : IAsyncDisposable
     private long _lastTimestampMs;
     private int _started;
 
+    private const int ReplayRecordBatchSize = 1_000;
+
     public LedgerEngine(
         IInputLog log,
         ISnapshotStore snapshots,
@@ -102,9 +104,20 @@ public sealed class LedgerEngine : IAsyncDisposable
         var state = RestoreFromSnapshot();
         _executor = new DeterministicExecutor(_ruleSets, state);
 
+        var bindings = new List<OutcomeBinding>();
         foreach (var entry in _log.ReadFrom(state.LastPosition + 1))
         {
-            RecordIfBound(entry, _executor.Apply(entry));
+            AddIfBound(bindings, entry, _executor.Apply(entry));
+            if (entry.Position % ReplayRecordBatchSize == 0)
+            {
+                _outcomes.Record(entry.Position, bindings);
+                bindings.Clear();
+            }
+        }
+
+        if (_executor.State.LastPosition > _outcomes.RecordedThrough)
+        {
+            _outcomes.Record(_executor.State.LastPosition, bindings);
         }
 
         // Everything replayed came from the log, so all of it is durable.
@@ -186,9 +199,12 @@ public sealed class LedgerEngine : IAsyncDisposable
     {
         foreach (var snapshot in _snapshots.ValidSnapshotsNewestFirst())
         {
-            // A snapshot is derived output. If it disagrees with the log, or this build lacks
-            // its rule set, it cannot be trusted, so try an older one.
-            if (_ruleSets.TryGet(snapshot.RuleVersion, out _) && _log.ChainHashAt(snapshot.Position) == snapshot.LogHash)
+            // A snapshot is derived output. Skip it if it disagrees with the log, if this build lacks
+            // its rule set, or if the outcome store is behind it: replay starts after the snapshot,
+            // so outcomes the store lost before that point would never be recorded again.
+            if (_ruleSets.TryGet(snapshot.RuleVersion, out _)
+                && snapshot.Position <= _outcomes.RecordedThrough
+                && _log.ChainHashAt(snapshot.Position) == snapshot.LogHash)
             {
                 return snapshot.ToState();
             }
@@ -305,9 +321,17 @@ public sealed class LedgerEngine : IAsyncDisposable
                 // Swap in the new view before replying, so a client told "succeeded" always sees its transfer.
                 Volatile.Write(ref _balances, _balances!.With(block.Entries[^1].Position, block.Outcomes));
 
+                // One outcome store write per block, before any reply.
+                var bindings = new List<OutcomeBinding>();
                 for (var i = 0; i < block.Entries.Count; i++)
                 {
-                    RecordIfBound(block.Entries[i], block.Outcomes[i]);
+                    AddIfBound(bindings, block.Entries[i], block.Outcomes[i]);
+                }
+
+                _outcomes.Record(block.Entries[^1].Position, bindings);
+
+                for (var i = 0; i < block.Entries.Count; i++)
+                {
                     block.Requests[i].Reply.TrySetResult(block.Outcomes[i]);
                     Forget(block.Requests[i]);
                 }
@@ -352,11 +376,11 @@ public sealed class LedgerEngine : IAsyncDisposable
         });
     }
 
-    private void RecordIfBound(LogEntry entry, Outcome outcome)
+    private static void AddIfBound(List<OutcomeBinding> bindings, LogEntry entry, Outcome outcome)
     {
         if (entry.Command is TransferCommand transfer && outcome.BindsTransactionId())
         {
-            _outcomes.Record(transfer.TransactionId, outcome);
+            bindings.Add(new OutcomeBinding(transfer.TransactionId, outcome));
         }
     }
 
