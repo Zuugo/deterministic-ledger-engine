@@ -177,6 +177,27 @@ public class LedgerEngineTests
     }
 
     [Fact]
+    public async Task A_snapshot_ahead_of_the_outcome_store_is_skipped_and_the_store_is_rebuilt()
+    {
+        var options = new EngineOptions { SnapshotInterval = 2 };
+        await using (var first = Started(options))
+        {
+            await first.SubmitAsync(Transfer("mint-1", World, Alice, 10_000));
+            await first.SubmitAsync(Transfer("mint-2", World, Bob, 5_000));
+            await first.SubmitAsync(Transfer("t1", Alice, Bob, 3_000));
+        }
+
+        // The outcome store has lost everything, so the snapshot at position 2 is ahead of it.
+        var emptyStore = new InMemoryOutcomeStore();
+        await using var second = new LedgerEngine(_log, _snapshots, emptyStore, _clock, RuleSetRegistry.Default(), options);
+        second.Start();
+
+        Assert.Equal(1, _log.ReadFromCalls[^1]);
+        Assert.Equal(3, emptyStore.RecordedThrough);
+        Assert.IsType<Succeeded>(OutcomeOf(second.GetStatus(new TransactionId("mint-1"))));
+    }
+
+    [Fact]
     public async Task Block_timestamps_never_go_backwards()
     {
         await using var engine = Started();

@@ -13,7 +13,7 @@ executed deterministically. The earlier Python version is preserved at the
 - [x] Solution structure (Domain, Application, Infrastructure, Api)
 - [x] Domain: money, transactions, versioned rules, deterministic executor
 - [x] Application: engine pipeline, recovery, snapshots
-- [ ] Infrastructure: input log and snapshot storage
+- [x] Infrastructure: segmented log files, snapshot files, SQLite outcome store
 - [ ] Api: HTTP endpoints
 - [ ] Distribution: consensus and partitions
 
@@ -36,11 +36,12 @@ dotnet test
 src/
   Ledger.Domain/          core model and deterministic executor (no dependencies)
   Ledger.Application/     engine pipeline and storage ports
-  Ledger.Infrastructure/  storage adapters
+  Ledger.Infrastructure/  log files, snapshots, SQLite outcome store
   Ledger.Api/             HTTP endpoints
 tests/
   Ledger.Domain.Tests/
   Ledger.Application.Tests/
+  Ledger.Infrastructure.Tests/
 docs/
   architecture.md
 ```
