@@ -1,4 +1,5 @@
 using Ledger.Api.Configuration;
+using Ledger.Api.Endpoints;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddLedger(builder.Configuration);
@@ -9,7 +10,8 @@ app.UseStatusCodePages();
 app.UseAuthentication();
 app.UseAuthorization();
 
-app.MapGet("/health", () => Results.Ok());
+app.MapTransferEndpoints();
+app.MapAccountEndpoints();
 
 app.Run();
 
