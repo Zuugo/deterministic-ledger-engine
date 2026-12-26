@@ -14,7 +14,7 @@ executed deterministically. The earlier Python version is preserved at the
 - [x] Domain: money, transactions, versioned rules, deterministic executor
 - [x] Application: engine pipeline, recovery, snapshots
 - [x] Infrastructure: segmented log files, snapshot files, SQLite outcome store
-- [ ] Api: HTTP endpoints
+- [x] Api: HTTP endpoints, API keys, door checks
 - [ ] Distribution: consensus and partitions
 
 ## Design
@@ -30,6 +30,26 @@ dotnet build
 dotnet test
 ```
 
+## Run the API
+
+```
+ASPNETCORE_ENVIRONMENT=Development dotnet run --project src/Ledger.Api
+```
+
+Development configuration has two keys, for local use only:
+`dev-admin-key` (admin) and `dev-shop-key` (may use `shop:*` accounts).
+Data is stored in `src/Ledger.Api/data/`.
+
+```
+curl -H "X-Api-Key: dev-admin-key" -H "Content-Type: application/json" \
+  -d '{"transactionId":"mint-1","from":"@world","to":"shop:alice","amountMinor":5000,"currency":"USD","createdAtMs":'$(date +%s000)'}' \
+  http://localhost:5000/transfers
+
+curl -H "X-Api-Key: dev-shop-key" http://localhost:5000/accounts/shop:alice/balances
+```
+
+Use the port printed when the app starts.
+
 ## Structure
 
 ```
@@ -37,11 +57,12 @@ src/
   Ledger.Domain/          core model and deterministic executor (no dependencies)
   Ledger.Application/     engine pipeline and storage ports
   Ledger.Infrastructure/  log files, snapshots, SQLite outcome store
-  Ledger.Api/             HTTP endpoints
+  Ledger.Api/             HTTP endpoints, API keys, wiring
 tests/
   Ledger.Domain.Tests/
   Ledger.Application.Tests/
   Ledger.Infrastructure.Tests/
+  Ledger.Api.Tests/
 docs/
   architecture.md
 ```

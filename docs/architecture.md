@@ -258,6 +258,57 @@ On macOS a plain `fsync` only reaches the drive's own cache, so the engine
 uses `F_FULLFSYNC` there (and SQLite's `fullfsync`). New and renamed files
 also sync their folder, so the file itself survives a power cut.
 
+## Api
+
+### Endpoints
+
+| Method and path | Purpose |
+|---|---|
+| `POST /transfers` | Submit a transfer |
+| `GET /transfers/{transactionId}` | Check what happened to a transfer |
+| `GET /accounts/{account}/balances` | Durable balances, with the position they are as of |
+| `GET /health` | Whether the engine is running (no key needed) |
+
+### Amounts
+
+Clients send whole minor units and a currency code:
+`{"amountMinor": 5000, "currency": "USD"}`. The server keeps the list of
+supported currencies and their decimal places; a currency's decimal places
+must never change once used. Amounts above 9,007,199,254,740,991 (2^53 − 1,
+the largest whole number JavaScript holds exactly) are refused.
+
+### What each status tells the client
+
+| Status | Meaning | Client should |
+|---|---|---|
+| 200 | Succeeded (also for a retry of a success, with `replayed: true`) | Carry on |
+| 202 | Accepted or pending | Check `GET /transfers/{id}` later, or retry with the same ID |
+| 400 | Malformed request, never put in the log | Fix the request |
+| 401 / 403 | Missing or wrong key / not allowed on that account | Fix the key or the account |
+| 409 | The ID was already used for a different transfer | Use a new ID |
+| 422 | Refused by the ledger, for example `InsufficientFunds` | Don't retry the same ID; it gets the same answer |
+| 503 | The engine has stopped or is starting | Retry later with the same ID |
+
+### Permission
+
+- Every caller sends an API key in `X-Api-Key`. Configuration stores only the
+  key's SHA-256, compared in constant time.
+- A client may spend from and view only accounts matching its patterns
+  (`shop:*` or an exact name). Only an admin key may move money out of
+  `@world`.
+- `GET /transfers/{id}` shows postings only to a caller allowed on one of
+  their accounts.
+- Signed transfers checked by every replica are planned for the replica
+  design, where independent checkers make them worthwhile.
+
+### Checks at the door
+
+Before anything is put in the log, the API checks only what the request can
+show by itself: required fields, valid IDs and account names, a supported
+currency, a positive whole amount under the cap, a creation time, and the
+caller's permission. Business rules, such as whether there is enough money,
+stay in the executor, which knows the balance at the request's exact position.
+
 ## Layering (Clean Architecture)
 
 Dependencies point inward only, enforced by project references.
@@ -267,7 +318,7 @@ Dependencies point inward only, enforced by project references.
 | `Ledger.Domain` | Money, transactions, ledger state, rule sets, deterministic executor | nothing |
 | `Ledger.Application` | The engine pipeline (sequence, execute, publish, recover) and ports: `IInputLog`, `ISnapshotStore`, `IOutcomeStore`, `IClock` | Domain |
 | `Ledger.Infrastructure` | Segmented input log files, snapshot files, SQLite outcome store, system clock | Application, Domain |
-| `Ledger.Api` | HTTP endpoints | Application, Infrastructure |
+| `Ledger.Api` | HTTP endpoints, API key permission, door checks, wiring everything together | Application, Infrastructure |
 
 Storage ports describe what the storage is (an append-only log, snapshots),
 not generic repositories. The Application layer owns the commit rule even
@@ -283,6 +334,8 @@ though the file I/O lives in Infrastructure.
 
 ## Not yet designed
 
+- Signed transfers verified by every replica
+- An admin endpoint for rule upgrades
 - Consensus protocol and leader terms for the input log
 - Partitioning by state ownership and cross-partition transactions
 - External side effects (payment providers, notifications)
