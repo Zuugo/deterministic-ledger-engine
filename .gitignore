@@ -483,3 +483,6 @@ $RECYCLE.BIN/
 
 # Source folders named Log hold input-log code, not log output
 !src/**/Log/
+
+# Local ledger data from running the API
+src/Ledger.Api/data/
