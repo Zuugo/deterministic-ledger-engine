@@ -352,6 +352,20 @@ cluster keeps working while any one replica is down.
   bug, and the replica halts.
 - A leader never cuts or rewrites its own log.
 
+### Sending entries to followers
+
+- **One batch on its way per follower.** A batch holds up to 1,000 entries. The
+  next batch goes when the follower answers. A batch with no answer for a full
+  election timeout is treated as lost and sent again. Heartbeats still go out
+  on time, empty while a batch is on its way.
+- A follower that falls behind therefore catches up at one batch per round
+  trip: about two million entries a second at 1,000 entries per batch and a
+  0.5 ms round trip. Sending several batches at once (pipelining) is a later
+  optimization if it is ever needed.
+- **Busy leader.** When the leader's log is more than 10,000 entries ahead of
+  what is committed, it turns proposals away until followers catch up, and
+  clients get 503. This bounds memory and reply times when followers are slow.
+
 ### Votes
 
 - Each replica keeps a **vote file** with its current term and whom it voted
@@ -430,9 +444,48 @@ cluster keeps working while any one replica is down.
   gives the same run.
 - It checks Raft's safety properties throughout the run: at most one leader
   per term, matching logs, leaders holding every committed entry, and every
-  replica applying the same entry at each position. After the faults stop it
-  checks that the cluster recovers and commits again.
-- Tests inject known Raft bugs and check that the simulator catches them.
+  replica applying the same entry at each position. It also checks that a
+  replica's memory matches its disk after every step, and that a leader never
+  cuts its own log.
+- **Recovery check.** After the faults stop, clients keep writing for 2 s, then
+  stop. By the end there must be one leader, everything it holds must be
+  committed, and every replica must have applied it.
+- **Timing rule.** Raft can only elect a leader when a round trip fits inside the
+  election timeout, so the simulator refuses settings that break this. Its
+  profiles keep the shortest timeout at one and a half of the longest round
+  trips.
+- **Two profiles.** `ForSeed` picks the fault rates from the seed, so a sweep
+  covers calm runs, stormy runs and everything between. `Stormy` has two
+  crashes a second, 30% of them in the middle of a save, restarts within
+  milliseconds, a network cut every second and batches of 1 to 3 entries.
+- **Injected bugs.** Tests switch on three deliberate bugs and check that the
+  simulator catches each one for the right reason: voting without checking the
+  candidate's log (a new leader is missing committed entries), committing an
+  old-term entry by counting copies (the same), and sending a vote before
+  saving it (two leaders in one term).
+- **Running more seeds:** `SIM_SEEDS=3000 SIM_FIRST_SEED=1 dotnet test
+  tests/Ledger.Consensus.Tests`. To study one seed, replay it with a log:
+  `new Simulator(SimulationOptions.ForSeed(seed), Console.WriteLine).Run()`.
+
+### What the simulator found while the core was built
+
+- A leader answered every reply by sending again, even with a batch still on
+  its way, and every heartbeat started another chain. One run sent 1.87
+  million messages instead of about 7,000. Fixed by keeping one batch on its
+  way per follower.
+- Correct Raft "failed" stormy runs whose election timeout was shorter than a
+  round trip, which is Raft's timing rule. The rule is now enforced.
+- With one-entry batches over slow links, a lagging follower could not catch
+  up while clients kept writing: the one-batch-per-round-trip limit above.
+
+### Build status
+
+- **Built:** the Raft core and the simulator. 12,000 simulated runs (6,000 with
+  rates chosen per seed, 6,000 stormy) pass every check.
+- **Not built yet:** block format with terms, log truncation and the vote file
+  in storage; the engine running on the commit position; the network between
+  replicas; forwarding; clock checks; catch-up from snapshots and outcome
+  backfill.
 
 ## Layering (Clean Architecture)
 
