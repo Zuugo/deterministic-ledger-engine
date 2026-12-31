@@ -1,8 +1,9 @@
 # Deterministic Ledger Engine: Architecture
 
-This document is the specification for the engine's single-partition core.
-Distribution (consensus, partitions, cross-partition transactions) is designed
-on top of this core and is listed under [Not yet designed](#not-yet-designed).
+This document is the specification for the engine's single-partition core
+and its replication (see [Replication](#replication)). Partitions and
+cross-partition transactions are listed under
+[Not yet designed](#not-yet-designed).
 
 ## Core idea
 
@@ -74,7 +75,8 @@ per transaction allows group commit (one fsync covering a batch of inputs).
 A client may also be told "accepted at position N" as soon as step 1 holds,
 but not "succeeded".
 
-In the distributed version, "durable" means replicated to a quorum.
+With replication, "durable" means committed: durable on a majority of
+replicas (see [Replication](#replication)).
 
 ## Transaction identity and duplicates
 
@@ -201,7 +203,8 @@ describing an entry the log never kept.
 - The view uses `ImmutableDictionary`, so each new version shares unchanged
   balances with the previous one instead of copying them.
 
-In the distributed version, "durable" becomes "replicated to a quorum".
+With replication, "durable" becomes "committed" (see
+[Replication](#replication)).
 
 ## Storage
 
@@ -309,6 +312,128 @@ currency, a positive whole amount under the cap, a creation time, and the
 caller's permission. Business rules, such as whether there is enough money,
 stay in the executor, which knows the balance at the request's exact position.
 
+## Replication
+
+Three replicas keep the same input log with Raft, and each one runs it. The
+cluster keeps working while any one replica is down.
+
+### Shape
+
+- **Three replicas** (2f + 1 with f = 1) on separate machines, power and
+  buildings. Membership is fixed at three; membership changes are not designed.
+- **One log.** The input log is Raft's log: a Raft entry number is a log
+  position. Each block stores its term, and a block never mixes terms.
+- **Replicate inputs, execute everywhere.** Every replica runs every committed
+  entry. Each block's outcomes feed a SHA-256 outcome fingerprint chain that
+  replicas compare; a replica whose fingerprint differs halts.
+- **Our own Raft**, tested by deterministic simulation from the start (see
+  [Testing replication](#testing-replication)).
+
+### Committing and executing
+
+- An entry is **committed** once it is durable on a majority (2 of 3). A leader
+  counts copies only for entries from its own term; earlier entries become
+  committed together with them.
+- A new leader immediately writes a **new-term entry**, so earlier entries
+  commit without waiting for client traffic. The executor skips it.
+- A replica **executes only committed entries**, so nothing it computes is ever
+  undone. The outcome store, snapshots and the balance view only see committed
+  positions, the same rule as before with "durable" replaced by "committed".
+- Replies wait for commit and execution, with the same reply timeout
+  (Accepted or Pending after 2 s).
+- On restart a replica replays its own log only up to the last position it
+  knows was committed (the outcome store's high-water mark). Later entries wait
+  for the leader.
+
+### The log under Raft
+
+- A follower may cut the tail of its log when the leader's log differs there.
+  Only uncommitted entries can be cut; a request to cut a committed entry is a
+  bug, and the replica halts.
+- A leader never cuts or rewrites its own log.
+
+### Votes
+
+- Each replica keeps a **vote file** with its current term and whom it voted
+  for in that term. It is saved whenever either changes, and **before** any
+  message that depends on it is sent.
+- It is written like a snapshot: temp file, fsync, rename, fsync directory.
+- If saving fails, the replica stops rather than sending the vote anyway.
+
+### Elections
+
+- **Pre-Vote:** before raising its term, a replica asks whether the others would
+  vote for it. A replica says yes only if it has not heard from a leader for a
+  full election timeout and the asker's log is at least as up to date. A
+  replica cut off from the network therefore never raises its term, and
+  rejoins without forcing an election.
+- **CheckQuorum:** a leader that has not heard from a majority for a full
+  election timeout steps down.
+- A replica that has heard from a live leader recently ignores vote requests
+  with a higher term.
+
+### Time
+
+- The leader stamps each block with the **larger of its own clock and the last
+  timestamp in the log**, so log time never goes backwards across leader
+  changes.
+- **Clock checks.** Heartbeats and replies carry clock readings, so each replica
+  estimates its offset from the others. A replica more than the maximum offset
+  (default 500 ms) away from the majority will not stand for election, steps
+  down if it leads, and raises an alarm. Followers do not vote for such a
+  candidate.
+- **Per-block check.** A follower does not accept a block stamped more than the
+  maximum offset ahead of its own clock. To Raft this looks like a lost
+  message; the block cannot commit and the leader steps down.
+- Raft's safety never depends on clocks. These checks protect the ledger's time
+  rules (the ID window and `CreatedInFuture`).
+- **Known limit:** two wrong clocks outvote one good one. Each machine should
+  use a different time source.
+
+### Catching up
+
+- When a follower needs entries the leader no longer keeps, the leader sends
+  its latest snapshot in checksummed chunks, then the blocks after it. The
+  follower writes the snapshot atomically and its log restarts after N.
+- Snapshots gain two fields: the **term of block N**, needed to check that
+  block N + 1 follows on, and the **outcome fingerprint at N**, so the
+  fingerprint chain continues.
+- **Outcome backfill.** A replica that caught up from a snapshot copies older
+  outcomes from another replica in the background, oldest first, in batches
+  that each move a low-water mark. Until it finishes, a status lookup for an
+  unknown transaction ID returns 503 ("try another replica"), never "not found".
+
+### Writes and reads
+
+- Clients may send writes to any replica. A follower runs the checks at the
+  door, forwards the request to the leader and passes the reply back.
+- If the leader changes while a request is being forwarded, the follower
+  returns 202 Pending with the transaction ID; the client checks the status or
+  retries with the same ID.
+- With no leader, the follower waits up to the reply timeout, then returns 503.
+- Reads go to any replica with a `minPosition`; the replica waits about 1 s to
+  reach it, else returns 503.
+
+### Testing replication
+
+- **The Raft core is a pure state machine** (`Ledger.Consensus`). It takes
+  events (a tick, a message, a proposal) and returns actions (save the vote,
+  write to the log, send a message, entries committed, role changed). It never
+  uses threads, I/O or the clock, and its randomness comes from a seeded
+  generator passed in.
+- **Driver contract:** perform the actions in order, and make every save
+  durable before performing any later action.
+- **The simulator** (`tests/Ledger.Simulation`) runs all replicas on one thread.
+  A single seed controls the network (delay, loss, duplication, reordering,
+  partitions including one-way ones), the disk (crashes in the middle of a
+  write), clock speed differences, crashes and restarts. The same seed always
+  gives the same run.
+- It checks Raft's safety properties throughout the run: at most one leader
+  per term, matching logs, leaders holding every committed entry, and every
+  replica applying the same entry at each position. After the faults stop it
+  checks that the cluster recovers and commits again.
+- Tests inject known Raft bugs and check that the simulator catches them.
+
 ## Layering (Clean Architecture)
 
 Dependencies point inward only, enforced by project references.
@@ -316,6 +441,7 @@ Dependencies point inward only, enforced by project references.
 | Project | Responsibility | Depends on |
 |---|---|---|
 | `Ledger.Domain` | Money, transactions, ledger state, rule sets, deterministic executor | nothing |
+| `Ledger.Consensus` | Raft as a pure state machine: elections, log replication, commit rule | nothing |
 | `Ledger.Application` | The engine pipeline (sequence, execute, publish, recover) and ports: `IInputLog`, `ISnapshotStore`, `IOutcomeStore`, `IClock` | Domain |
 | `Ledger.Infrastructure` | Segmented input log files, snapshot files, SQLite outcome store, system clock | Application, Domain |
 | `Ledger.Api` | HTTP endpoints, API key permission, door checks, wiring everything together | Application, Infrastructure |
@@ -337,7 +463,6 @@ though the file I/O lives in Infrastructure.
 - Signed transfers verified by every replica (research plan in
   [research.md](research.md))
 - An admin endpoint for rule upgrades
-- Consensus protocol and leader terms for the input log
 - Partitioning by state ownership and cross-partition transactions
 - External side effects (payment providers, notifications)
 - Log archiving: moving old segments out once a snapshot covers them
