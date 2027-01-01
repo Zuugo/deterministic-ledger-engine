@@ -334,7 +334,8 @@ though the file I/O lives in Infrastructure.
 
 ## Not yet designed
 
-- Signed transfers verified by every replica
+- Signed transfers verified by every replica (research plan in
+  [research.md](research.md))
 - An admin endpoint for rule upgrades
 - Consensus protocol and leader terms for the input log
 - Partitioning by state ownership and cross-partition transactions
