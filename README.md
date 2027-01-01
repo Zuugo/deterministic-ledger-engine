@@ -21,11 +21,6 @@ executed deterministically. The earlier Python version is preserved at the
 
 See [docs/architecture.md](docs/architecture.md).
 
-## Research
-
-The research question, quantum-safe signed transfers without ledger bloat,
-is in [docs/research.md](docs/research.md).
-
 ## Build and test
 
 Requires the .NET 10 SDK.
@@ -69,11 +64,11 @@ tests/
   Ledger.Infrastructure.Tests/
   Ledger.Api.Tests/
 docs/
-  architecture.md         design and decisions
-  research.md             research question and plan
+  architecture.md
 ```
 
 ## Author
 
+K.E Mambo:
 Backend-focused engineer building systems with strong guarantees around
 correctness and reliability.
