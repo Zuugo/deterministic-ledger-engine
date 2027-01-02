@@ -249,7 +249,8 @@ public sealed class LedgerEngine : IAsyncDisposable
 
                     block = new Block(entries, requests);
                     _toExecute.Writer.TryWrite(block);
-                    _log.Append(entries);
+                    // Term 0: a single replica writing without replication, until Raft drives the log.
+                    _log.Append(term: 0, entries);
 
                     for (var i = 0; i < entries.Length; i++)
                     {

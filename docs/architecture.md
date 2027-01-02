@@ -217,10 +217,16 @@ With replication, "durable" becomes "committed" (see
 - Each block is written and synced as one **sealed unit**:
 
 ```
-"LBLK" | format version | hash algorithm | entry count | payload length
+"LBLK" | format version | hash algorithm | term | entry count | payload length
 payload: per entry { length | entry bytes | chain hash }
 checksum: SHA-256 of everything above
 ```
+
+- **Terms.** Every block holds the Raft term it was written in, and a block
+  never mixes terms. Terms never go down along the log. Term 0 means written
+  by a single replica without replication. Blocks in format 1, written before
+  terms existed, have no term field and are read as term 0, so older logs
+  still open with the same entries and chain hashes.
 
 - **Hash chain.** Each entry's chain hash is SHA-256 of the previous entry's
   chain hash plus the entry's exact stored bytes. Every block records which
@@ -232,8 +238,32 @@ checksum: SHA-256 of everything above
     carries on. Nothing in it was ever published.
   - A damaged block with an intact block after it, or damage in an older
     segment, stops the engine with `LogCorruptedException`.
+  - A block in a format this build does not know also stops it. It is never
+    mistaken for a torn write and cut off.
+- **Cutting the tail.** Raft sometimes has a follower remove uncommitted
+  entries from the end of its log. A sealed block cannot be changed, only kept
+  or thrown away whole, so a cut that falls inside a block needs a new block
+  for the entries before it. The steps are ordered so that a power cut at any
+  moment leaves the start of the old log with every entry before the cut:
+  1. Delete whole segments that start at or after the cut, newest first.
+  2. Write a new copy of the segment holding the cut: its whole blocks before
+     the cut, plus a new block with the entries of the cut block that stay.
+  3. Sync the copy, rename it over the old segment in one step, sync the
+     folder. A copy left behind by a crash before the rename is deleted on open.
+
+  A test acts out a crash after every one of these steps. Cuts are rare (only
+  after a leader change), so rewriting one segment of up to 64 MB is fine.
 - The hash chain only proves history was not edited if the latest hash also
   lives somewhere an attacker cannot change (other replicas, an auditor).
+
+### Vote file
+
+One small file per replica, `vote`: "LVOT", a format version, the current
+term, whom the replica voted for in it (if anyone), then a SHA-256 checksum.
+Saved atomically like a snapshot, before any message that depends on it is
+sent. A damaged file, or one in an unknown format, stops the replica from
+starting: guessing "no vote" could let it vote twice in a term. The store also
+refuses to move the term backwards or to change a vote within a term.
 
 ### Encoding
 
@@ -480,12 +510,12 @@ cluster keeps working while any one replica is down.
 
 ### Build status
 
-- **Built:** the Raft core and the simulator. 12,000 simulated runs (6,000 with
-  rates chosen per seed, 6,000 stormy) pass every check.
-- **Not built yet:** block format with terms, log truncation and the vote file
-  in storage; the engine running on the commit position; the network between
-  replicas; forwarding; clock checks; catch-up from snapshots and outcome
-  backfill.
+- **Built:** the Raft core and the simulator (12,000 simulated runs pass every
+  check); terms in log blocks, safe cuts of the log's tail and the vote file
+  in storage.
+- **Not built yet:** the engine running on the commit position; the network
+  between replicas; forwarding; clock checks; catch-up from snapshots and
+  outcome backfill.
 
 ## Layering (Clean Architecture)
 

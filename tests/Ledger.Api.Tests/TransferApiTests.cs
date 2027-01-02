@@ -165,7 +165,13 @@ public sealed class TransferApiTests : IDisposable
 
     private sealed class FailingInputLog : IInputLog
     {
-        public void Append(IReadOnlyList<LogEntry> block) => throw new IOException("Simulated disk failure.");
+        public long LastPosition => 0;
+
+        public void Append(long term, IReadOnlyList<LogEntry> block) => throw new IOException("Simulated disk failure.");
+
+        public void TruncateFrom(long fromPosition) => throw new IOException("Simulated disk failure.");
+
+        public long TermAt(long position) => 0;
 
         public IEnumerable<LogEntry> ReadFrom(long fromPosition) => [];
 

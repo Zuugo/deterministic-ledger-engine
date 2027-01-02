@@ -165,7 +165,7 @@ public class LedgerEngineTests
     [Fact]
     public async Task A_snapshot_that_does_not_match_the_log_is_ignored()
     {
-        _log.Append([new LogEntry(1, _clock.NowMs, Transfer("mint-1", World, Alice, 100))]);
+        _log.Append(0, [new LogEntry(1, _clock.NowMs, Transfer("mint-1", World, Alice, 100))]);
         _snapshots.Save(new LedgerSnapshot(
             1, _clock.NowMs, 1, "not-this-log", [new SnapshotBalance(Alice, new Money(999_999, Usd))], []));
 
