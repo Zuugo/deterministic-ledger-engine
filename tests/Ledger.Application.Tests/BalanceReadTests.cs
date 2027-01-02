@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Ledger.Application.Engine;
 using Ledger.Application.Tests.Fakes;
 using Ledger.Domain.Log;
@@ -74,12 +75,11 @@ public class BalanceReadTests
         await engine.SubmitAsync(Transfer("mint-1", World, Alice, 1_000));
 
         using var done = new CancellationTokenSource();
-        var readerRunning = new TaskCompletionSource();
-        var positionsSeen = new HashSet<long>();
+        var firstRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var positionsSeen = new ConcurrentDictionary<long, bool>();
         var tornReads = 0;
         var reader = Task.Run(() =>
         {
-            readerRunning.SetResult();
             while (!done.IsCancellationRequested)
             {
                 var view = engine.Balances;
@@ -89,18 +89,30 @@ public class BalanceReadTests
                     tornReads++;
                 }
 
-                positionsSeen.Add(view.Position);
+                positionsSeen.TryAdd(view.Position, true);
+                firstRead.TrySetResult();
             }
         });
 
-        await readerRunning.Task;
-        await Task.WhenAll(Enumerable.Range(1, 300).Select(i =>
-            engine.SubmitAsync(i % 2 == 0 ? Transfer($"t{i}", Alice, Bob, 1) : Transfer($"t{i}", Bob, Alice, 1))));
+        await firstRead.Task;
+
+        // Keep publishing until the reader has caught the balances part-way through a
+        // round, so the check means something even on a busy machine.
+        var sawMidway = false;
+        for (var round = 0; round < 20 && !sawMidway; round++)
+        {
+            var before = engine.Balances.Position;
+            await Task.WhenAll(Enumerable.Range(1, 300).Select(i => engine.SubmitAsync(
+                i % 2 == 0 ? Transfer($"r{round}-t{i}", Alice, Bob, 1) : Transfer($"r{round}-t{i}", Bob, Alice, 1))));
+            var after = engine.Balances.Position;
+            sawMidway = positionsSeen.Keys.Any(position => position > before && position < after);
+        }
+
         await done.CancelAsync();
         await reader;
 
         Assert.Equal(0, tornReads);
-        Assert.True(positionsSeen.Count > 1, "The reader should have raced with the publisher.");
+        Assert.True(sawMidway, "The reader should have read the balances part-way through publishing.");
     }
 
     [Fact]
