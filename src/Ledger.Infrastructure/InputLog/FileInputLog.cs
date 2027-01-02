@@ -12,21 +12,31 @@ namespace Ledger.Infrastructure.InputLog;
 /// The input log on disk: a folder of segment files named by their first position,
 /// each holding sealed blocks. A block is written and synced as one unit:
 /// <code>
-/// "LBLK" | format version (1 byte) | hash algorithm (1 byte) | entry count (int32) | payload length (int32)
+/// "LBLK" | format version (1 byte) | hash algorithm (1 byte) | term (int64) | entry count (int32) | payload length (int32)
 /// payload: for each entry { entry length (int32) | entry bytes | chain hash (32 bytes) }
 /// checksum: SHA-256 of everything above (32 bytes)
 /// </code>
+/// Every entry in a block belongs to the block's term, and terms never go down along
+/// the log. Blocks in format 1, written before replication, have no term field and
+/// are read as term 0.
+/// <para>
 /// An entry's chain hash is SHA-256(previous entry's chain hash | entry bytes), starting
-/// from 32 zero bytes. On open, a torn block at the very end of the log (an unfinished
-/// write) is cut off; damage anywhere else throws <see cref="LogCorruptedException"/>.
+/// from 32 zero bytes. The term is covered by the block checksum, not the chain. On
+/// open, a torn block at the very end of the log (an unfinished write) is cut off;
+/// damage anywhere else, or a block in a format this build does not know, throws
+/// <see cref="LogCorruptedException"/>.
+/// </para>
 /// </summary>
 public sealed class FileInputLog : IInputLog, IDisposable
 {
     public const long DefaultMaxSegmentBytes = 64L * 1024 * 1024;
 
-    private const byte FormatVersion = 1;
+    private const byte FormatVersion = 2;
+    private const byte FormatBeforeTerms = 1;
     private const byte Sha256Algorithm = 1;
-    private const int HeaderSize = 14;
+    private const int HeaderSize = 22;
+    private const int HeaderSizeBeforeTerms = 14;
+    private const int FixedStartSize = 6;
     private const int HashSize = 32;
     private const string SegmentExtension = ".seg";
 
@@ -40,6 +50,7 @@ public sealed class FileInputLog : IInputLog, IDisposable
     private FileStream? _current;
     private long _currentLength;
     private byte[] _lastHash = new byte[HashSize];
+    private long _lastTerm;
     private bool _failed;
 
     public FileInputLog(string directory, long maxSegmentBytes = DefaultMaxSegmentBytes)
@@ -56,8 +67,9 @@ public sealed class FileInputLog : IInputLog, IDisposable
     /// <summary>Position of the last durable entry; 0 for an empty log.</summary>
     public long LastPosition { get; private set; }
 
-    public void Append(IReadOnlyList<LogEntry> block)
+    public void Append(long term, IReadOnlyList<LogEntry> block)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(term);
         ArgumentNullException.ThrowIfNull(block);
         if (block.Count == 0)
         {
@@ -71,6 +83,13 @@ public sealed class FileInputLog : IInputLog, IDisposable
                 throw new InvalidOperationException("An earlier append failed. Reopen the log to recover from what is on disk.");
             }
 
+            if (term < _lastTerm)
+            {
+                throw new ArgumentException(
+                    $"Term {term} is older than the log's last term {_lastTerm}; terms never go down along the log.",
+                    nameof(term));
+            }
+
             for (var i = 0; i < block.Count; i++)
             {
                 var expected = LastPosition + 1 + i;
@@ -80,7 +99,7 @@ public sealed class FileInputLog : IInputLog, IDisposable
                 }
             }
 
-            var (bytes, lastHash) = EncodeBlock(block, _lastHash);
+            var (bytes, lastHash) = EncodeBlock(term, block, _lastHash);
             long offset;
             try
             {
@@ -100,10 +119,11 @@ public sealed class FileInputLog : IInputLog, IDisposable
                 throw;
             }
 
-            _blocks.Add(new BlockLocation(_segments.Count - 1, offset, block[0].Position, block.Count, lastHash));
+            _blocks.Add(new BlockLocation(_segments.Count - 1, offset, block[0].Position, block.Count, term, lastHash));
             _currentLength += bytes.Length;
             LastPosition += block.Count;
             _lastHash = lastHash;
+            _lastTerm = term;
         }
     }
 
@@ -128,6 +148,24 @@ public sealed class FileInputLog : IInputLog, IDisposable
         return Read(blocks, segments, previousHash, fromPosition);
     }
 
+    public long TermAt(long position)
+    {
+        lock (_lock)
+        {
+            if (position == 0)
+            {
+                return 0;
+            }
+
+            if (position < 0 || position > LastPosition)
+            {
+                throw new ArgumentOutOfRangeException(nameof(position), position, $"The log holds positions 1 to {LastPosition}.");
+            }
+
+            return _blocks[FindBlock(position)].Term;
+        }
+    }
+
     public string? ChainHashAt(long position)
     {
         lock (_lock)
@@ -146,7 +184,7 @@ public sealed class FileInputLog : IInputLog, IDisposable
 
             var previousHash = index == 0 ? new byte[HashSize] : _blocks[index - 1].LastHash;
             using var stream = OpenForReading(_segments[location.SegmentIndex].Path);
-            var entries = ParseBlock(ReadBlock(stream, location.Offset), location.FirstPosition, previousHash, Describe(location));
+            var (_, entries) = ParseBlock(ReadBlock(stream, location.Offset), location.FirstPosition, previousHash, Describe(location));
             return Convert.ToHexStringLower(entries[(int)(position - location.FirstPosition)].ChainHash);
         }
     }
@@ -168,6 +206,7 @@ public sealed class FileInputLog : IInputLog, IDisposable
 
         var expectedPosition = 1L;
         var previousHash = new byte[HashSize];
+        var previousTerm = 0L;
 
         for (var s = 0; s < files.Count; s++)
         {
@@ -192,6 +231,13 @@ public sealed class FileInputLog : IInputLog, IDisposable
 
             while (offset < bytes.Length)
             {
+                // A block this build cannot read must stop the log from opening, never be
+                // mistaken for a torn write and cut off.
+                if (StartsBlockInUnknownFormat(bytes, offset, out var unknownFormat))
+                {
+                    throw new LogCorruptedException($"The block at byte {offset} of {name} uses block format {unknownFormat}, which this build cannot read.");
+                }
+
                 if (!IsSealedBlockAt(bytes, offset, out var blockLength))
                 {
                     // A power cut can only tear the end of the log. Anything sealed after the
@@ -205,10 +251,16 @@ public sealed class FileInputLog : IInputLog, IDisposable
                     throw new LogCorruptedException($"Damaged block in {name} at byte {offset}, with intact data after it.");
                 }
 
-                var location = new BlockLocation(segmentIndex, offset, expectedPosition, 0, []);
-                var entries = ParseBlock(bytes.AsSpan(offset, blockLength), expectedPosition, previousHash, Describe(location, name));
+                var location = new BlockLocation(segmentIndex, offset, expectedPosition, 0, 0, []);
+                var (term, entries) = ParseBlock(bytes.AsSpan(offset, blockLength), expectedPosition, previousHash, Describe(location, name));
+                if (term < previousTerm)
+                {
+                    throw new LogCorruptedException($"The {Describe(location, name)} has term {term}, older than the term {previousTerm} before it.");
+                }
+
                 previousHash = entries[^1].ChainHash;
-                _blocks.Add(location with { Count = entries.Count, LastHash = previousHash });
+                previousTerm = term;
+                _blocks.Add(location with { Count = entries.Count, Term = term, LastHash = previousHash });
                 expectedPosition += entries.Count;
                 offset += blockLength;
             }
@@ -216,6 +268,7 @@ public sealed class FileInputLog : IInputLog, IDisposable
 
         LastPosition = expectedPosition - 1;
         _lastHash = previousHash;
+        _lastTerm = previousTerm;
 
         if (_segments.Count > 0)
         {
@@ -251,7 +304,7 @@ public sealed class FileInputLog : IInputLog, IDisposable
                     openSegment = location.SegmentIndex;
                 }
 
-                var entries = ParseBlock(ReadBlock(stream!, location.Offset), location.FirstPosition, previousHash, Describe(location));
+                var (_, entries) = ParseBlock(ReadBlock(stream!, location.Offset), location.FirstPosition, previousHash, Describe(location));
                 previousHash = entries[^1].ChainHash;
 
                 foreach (var parsed in entries)
@@ -291,7 +344,7 @@ public sealed class FileInputLog : IInputLog, IDisposable
     private string Describe(BlockLocation location, string? name = null) =>
         $"block at byte {location.Offset} of {name ?? Path.GetFileName(_segments[location.SegmentIndex].Path)}";
 
-    private static (byte[] Bytes, byte[] LastHash) EncodeBlock(IReadOnlyList<LogEntry> entries, byte[] previousHash)
+    private static (byte[] Bytes, byte[] LastHash) EncodeBlock(long term, IReadOnlyList<LogEntry> entries, byte[] previousHash)
     {
         using var payload = new MemoryStream();
         var hash = previousHash;
@@ -311,17 +364,22 @@ public sealed class FileInputLog : IInputLog, IDisposable
         Magic.CopyTo(block, 0);
         block[4] = FormatVersion;
         block[5] = Sha256Algorithm;
-        BinaryPrimitives.WriteInt32LittleEndian(block.AsSpan(6), entries.Count);
-        BinaryPrimitives.WriteInt32LittleEndian(block.AsSpan(10), payloadBytes.Length);
+        BinaryPrimitives.WriteInt64LittleEndian(block.AsSpan(6), term);
+        BinaryPrimitives.WriteInt32LittleEndian(block.AsSpan(14), entries.Count);
+        BinaryPrimitives.WriteInt32LittleEndian(block.AsSpan(18), payloadBytes.Length);
         payloadBytes.CopyTo(block, HeaderSize);
         SHA256.HashData(block.AsSpan(0, HeaderSize + payloadBytes.Length), block.AsSpan(HeaderSize + payloadBytes.Length));
         return (block, hash);
     }
 
-    /// <summary>Reads a sealed block's entries and checks them: format, hash algorithm, positions and the hash chain.</summary>
-    private static List<ParsedEntry> ParseBlock(ReadOnlySpan<byte> block, long expectedFirstPosition, byte[] previousHash, string where)
+    /// <summary>
+    /// Reads a sealed block's term and entries and checks them: format, hash algorithm,
+    /// positions and the hash chain.
+    /// </summary>
+    private static (long Term, List<ParsedEntry> Entries) ParseBlock(ReadOnlySpan<byte> block, long expectedFirstPosition, byte[] previousHash, string where)
     {
-        if (block[4] != FormatVersion)
+        var headerSize = HeaderSizeFor(block[4]);
+        if (headerSize < 0)
         {
             throw new LogCorruptedException($"The {where} uses block format {block[4]}, which this build cannot read.");
         }
@@ -331,8 +389,14 @@ public sealed class FileInputLog : IInputLog, IDisposable
             throw new LogCorruptedException($"The {where} uses hash algorithm {block[5]}, which this build cannot check.");
         }
 
-        var count = BinaryPrimitives.ReadInt32LittleEndian(block[6..]);
-        var payload = block.Slice(HeaderSize, BinaryPrimitives.ReadInt32LittleEndian(block[10..]));
+        var term = block[4] == FormatBeforeTerms ? 0 : BinaryPrimitives.ReadInt64LittleEndian(block[6..]);
+        if (term < 0)
+        {
+            throw new LogCorruptedException($"The {where} has a negative term.");
+        }
+
+        var count = BinaryPrimitives.ReadInt32LittleEndian(block[(headerSize - 8)..]);
+        var payload = block.Slice(headerSize, BinaryPrimitives.ReadInt32LittleEndian(block[(headerSize - 4)..]));
         var entries = new List<ParsedEntry>(count);
         var hash = previousHash;
         var offset = 0;
@@ -384,32 +448,58 @@ public sealed class FileInputLog : IInputLog, IDisposable
             throw new LogCorruptedException($"The {where} has unexpected contents.");
         }
 
-        return entries;
+        return (term, entries);
+    }
+
+    /// <summary>Header length for a block format, or -1 for a format this build does not know.</summary>
+    private static int HeaderSizeFor(byte format) => format switch
+    {
+        FormatBeforeTerms => HeaderSizeBeforeTerms,
+        FormatVersion => HeaderSize,
+        _ => -1,
+    };
+
+    private static bool StartsBlockInUnknownFormat(ReadOnlySpan<byte> bytes, int offset, out byte format)
+    {
+        format = 0;
+        if (bytes.Length - offset < FixedStartSize || !bytes.Slice(offset, Magic.Length).SequenceEqual(Magic))
+        {
+            return false;
+        }
+
+        format = bytes[offset + 4];
+        return HeaderSizeFor(format) < 0;
     }
 
     private static bool IsSealedBlockAt(ReadOnlySpan<byte> bytes, int offset, out int blockLength)
     {
         blockLength = 0;
         var available = bytes.Length - offset;
-        if (available < HeaderSize + HashSize || !bytes.Slice(offset, Magic.Length).SequenceEqual(Magic))
+        if (available < FixedStartSize || !bytes.Slice(offset, Magic.Length).SequenceEqual(Magic))
         {
             return false;
         }
 
-        var payloadLength = BinaryPrimitives.ReadInt32LittleEndian(bytes[(offset + 10)..]);
-        if (payloadLength <= 0 || payloadLength > available - HeaderSize - HashSize)
+        var headerSize = HeaderSizeFor(bytes[offset + 4]);
+        if (headerSize < 0 || available < headerSize + HashSize)
+        {
+            return false;
+        }
+
+        var payloadLength = BinaryPrimitives.ReadInt32LittleEndian(bytes[(offset + headerSize - 4)..]);
+        if (payloadLength <= 0 || payloadLength > available - headerSize - HashSize)
         {
             return false;
         }
 
         Span<byte> checksum = stackalloc byte[HashSize];
-        SHA256.HashData(bytes.Slice(offset, HeaderSize + payloadLength), checksum);
-        if (!checksum.SequenceEqual(bytes.Slice(offset + HeaderSize + payloadLength, HashSize)))
+        SHA256.HashData(bytes.Slice(offset, headerSize + payloadLength), checksum);
+        if (!checksum.SequenceEqual(bytes.Slice(offset + headerSize + payloadLength, HashSize)))
         {
             return false;
         }
 
-        blockLength = HeaderSize + payloadLength + HashSize;
+        blockLength = headerSize + payloadLength + HashSize;
         return true;
     }
 
@@ -438,12 +528,21 @@ public sealed class FileInputLog : IInputLog, IDisposable
     private static byte[] ReadBlock(FileStream stream, long offset)
     {
         stream.Seek(offset, SeekOrigin.Begin);
-        var header = new byte[HeaderSize];
-        stream.ReadExactly(header);
-        var payloadLength = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(10));
-        var block = new byte[HeaderSize + payloadLength + HashSize];
+        var start = new byte[FixedStartSize];
+        stream.ReadExactly(start);
+        var headerSize = HeaderSizeFor(start[4]);
+        if (headerSize < 0)
+        {
+            throw new LogCorruptedException($"The block at byte {offset} of {Path.GetFileName(stream.Name)} changed format after the log was opened.");
+        }
+
+        var header = new byte[headerSize];
+        start.CopyTo(header, 0);
+        stream.ReadExactly(header.AsSpan(FixedStartSize));
+        var payloadLength = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(headerSize - 4));
+        var block = new byte[headerSize + payloadLength + HashSize];
         header.CopyTo(block, 0);
-        stream.ReadExactly(block.AsSpan(HeaderSize));
+        stream.ReadExactly(block.AsSpan(headerSize));
 
         if (!IsSealedBlockAt(block, 0, out _))
         {
@@ -484,7 +583,7 @@ public sealed class FileInputLog : IInputLog, IDisposable
 
     private sealed record Segment(string Path, long FirstPosition);
 
-    private sealed record BlockLocation(int SegmentIndex, long Offset, long FirstPosition, int Count, byte[] LastHash)
+    private sealed record BlockLocation(int SegmentIndex, long Offset, long FirstPosition, int Count, long Term, byte[] LastHash)
     {
         public long LastPositionInBlock => FirstPosition + Count - 1;
     }

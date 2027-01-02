@@ -7,6 +7,7 @@ internal sealed class InMemoryInputLog : IInputLog
 {
     private readonly Lock _lock = new();
     private readonly List<LogEntry> _entries = [];
+    private readonly List<long> _terms = [];
     private readonly List<long> _readFromCalls = [];
 
     /// <summary>When set, each append waits for a release, like a slow disk.</summary>
@@ -40,7 +41,18 @@ internal sealed class InMemoryInputLog : IInputLog
         }
     }
 
-    public void Append(IReadOnlyList<LogEntry> block)
+    public long LastPosition
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _entries.Count;
+            }
+        }
+    }
+
+    public void Append(long term, IReadOnlyList<LogEntry> block)
     {
         AppendGate?.Wait();
         if (AppendDelay > TimeSpan.Zero)
@@ -57,6 +69,15 @@ internal sealed class InMemoryInputLog : IInputLog
         lock (_lock)
         {
             _entries.AddRange(block);
+            _terms.AddRange(Enumerable.Repeat(term, block.Count));
+        }
+    }
+
+    public long TermAt(long position)
+    {
+        lock (_lock)
+        {
+            return position == 0 ? 0 : _terms[(int)(position - 1)];
         }
     }
 
