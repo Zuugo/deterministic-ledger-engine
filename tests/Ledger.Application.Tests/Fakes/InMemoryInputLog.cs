@@ -73,6 +73,16 @@ internal sealed class InMemoryInputLog : IInputLog
         }
     }
 
+    public void TruncateFrom(long fromPosition)
+    {
+        lock (_lock)
+        {
+            var start = (int)(fromPosition - 1);
+            _entries.RemoveRange(start, _entries.Count - start);
+            _terms.RemoveRange(start, _terms.Count - start);
+        }
+    }
+
     public long TermAt(long position)
     {
         lock (_lock)

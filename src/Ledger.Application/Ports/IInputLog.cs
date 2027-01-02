@@ -17,6 +17,14 @@ public interface IInputLog
     /// </summary>
     void Append(long term, IReadOnlyList<LogEntry> block);
 
+    /// <summary>
+    /// Removes every entry from <paramref name="fromPosition"/> on; Raft uses this on a
+    /// follower whose uncommitted tail differs from the leader's log. The caller must
+    /// never cut a committed entry. If it throws, the caller must stop and recover from
+    /// what is on disk, which still holds every entry before the cut.
+    /// </summary>
+    void TruncateFrom(long fromPosition);
+
     /// <summary>The term of the entry at <paramref name="position"/>; 0 for position 0.</summary>
     long TermAt(long position);
 

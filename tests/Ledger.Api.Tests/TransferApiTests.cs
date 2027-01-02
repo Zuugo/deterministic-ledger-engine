@@ -169,6 +169,8 @@ public sealed class TransferApiTests : IDisposable
 
         public void Append(long term, IReadOnlyList<LogEntry> block) => throw new IOException("Simulated disk failure.");
 
+        public void TruncateFrom(long fromPosition) => throw new IOException("Simulated disk failure.");
+
         public long TermAt(long position) => 0;
 
         public IEnumerable<LogEntry> ReadFrom(long fromPosition) => [];

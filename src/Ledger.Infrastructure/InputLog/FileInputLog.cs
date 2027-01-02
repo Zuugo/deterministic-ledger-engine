@@ -26,6 +26,13 @@ namespace Ledger.Infrastructure.InputLog;
 /// damage anywhere else, or a block in a format this build does not know, throws
 /// <see cref="LogCorruptedException"/>.
 /// </para>
+/// <para>
+/// <see cref="TruncateFrom"/> cuts the tail so that a power cut at any moment leaves a
+/// prefix of the old log that still holds every entry before the cut: later segments
+/// are deleted first, newest first; then the segment holding the cut is rewritten as a
+/// new copy (whole blocks before the cut, plus a new block for the entries of the cut
+/// block that stay), synced, and renamed over the old file in one step.
+/// </para>
 /// </summary>
 public sealed class FileInputLog : IInputLog, IDisposable
 {
@@ -39,6 +46,7 @@ public sealed class FileInputLog : IInputLog, IDisposable
     private const int FixedStartSize = 6;
     private const int HashSize = 32;
     private const string SegmentExtension = ".seg";
+    private const string TempExtension = ".tmp";
 
     private static readonly byte[] Magic = "LBLK"u8.ToArray();
 
@@ -66,6 +74,12 @@ public sealed class FileInputLog : IInputLog, IDisposable
 
     /// <summary>Position of the last durable entry; 0 for an empty log.</summary>
     public long LastPosition { get; private set; }
+
+    /// <summary>
+    /// For tests only: called after each durable step of a cut, so a test can throw
+    /// there to act out a crash at exactly that moment.
+    /// </summary>
+    internal Action<string>? AfterCutStep { get; set; }
 
     public void Append(long term, IReadOnlyList<LogEntry> block)
     {
@@ -148,6 +162,56 @@ public sealed class FileInputLog : IInputLog, IDisposable
         return Read(blocks, segments, previousHash, fromPosition);
     }
 
+    /// <summary>
+    /// Removes every entry from <paramref name="fromPosition"/> on. Cutting at
+    /// <see cref="LastPosition"/> + 1 changes nothing. Readers must not be reading while
+    /// a cut runs. If it throws, reopen the log to see what is on disk: always a prefix
+    /// of the log before the cut, holding every entry before <paramref name="fromPosition"/>.
+    /// </summary>
+    public void TruncateFrom(long fromPosition)
+    {
+        lock (_lock)
+        {
+            if (_failed)
+            {
+                throw new InvalidOperationException("An earlier write failed. Reopen the log to recover from what is on disk.");
+            }
+
+            if (fromPosition < 1 || fromPosition > LastPosition + 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(fromPosition), fromPosition, $"A cut must fall between 1 and {LastPosition + 1}.");
+            }
+
+            if (fromPosition == LastPosition + 1)
+            {
+                return;
+            }
+
+            try
+            {
+                _current?.Dispose();
+                _current = null;
+                DeleteSegmentsFrom(fromPosition);
+                RewriteLastSegmentUpTo(fromPosition);
+
+                LastPosition = fromPosition - 1;
+                _lastHash = _blocks.Count == 0 ? new byte[HashSize] : _blocks[^1].LastHash;
+                _lastTerm = _blocks.Count == 0 ? 0 : _blocks[^1].Term;
+                if (_segments.Count > 0)
+                {
+                    _current = new FileStream(_segments[^1].Path, FileMode.Open, FileAccess.Write, FileShare.Read, bufferSize: 0);
+                    _currentLength = _current.Seek(0, SeekOrigin.End);
+                }
+            }
+            catch
+            {
+                // What reached the disk is unknown; only reopening can tell.
+                _failed = true;
+                throw;
+            }
+        }
+    }
+
     public long TermAt(long position)
     {
         lock (_lock)
@@ -198,9 +262,95 @@ public sealed class FileInputLog : IInputLog, IDisposable
         }
     }
 
+    /// <summary>Step 1 of a cut: delete whole segments that start at or after the cut, newest first.</summary>
+    private void DeleteSegmentsFrom(long fromPosition)
+    {
+        while (_segments.Count > 0 && _segments[^1].FirstPosition >= fromPosition)
+        {
+            var segment = _segments[^1];
+            File.Delete(segment.Path);
+            DurableSync.FlushDirectory(_directory);
+            _segments.RemoveAt(_segments.Count - 1);
+            _blocks.RemoveAll(block => block.SegmentIndex == _segments.Count);
+            AfterCutStep?.Invoke("deleted " + Path.GetFileName(segment.Path));
+        }
+    }
+
+    /// <summary>
+    /// Step 2 of a cut: if the last segment still holds entries at or after the cut,
+    /// write a new copy that ends just before it, sync it, and rename it over the old file.
+    /// </summary>
+    private void RewriteLastSegmentUpTo(long fromPosition)
+    {
+        if (_blocks.Count == 0 || _blocks[^1].LastPositionInBlock < fromPosition)
+        {
+            return;
+        }
+
+        var cutIndex = FindBlock(fromPosition);
+        var cut = _blocks[cutIndex];
+        var segment = _segments[cut.SegmentIndex];
+        var previousHash = cutIndex == 0 ? new byte[HashSize] : _blocks[cutIndex - 1].LastHash;
+        var keep = (int)(fromPosition - cut.FirstPosition);
+        var tempPath = Path.ChangeExtension(segment.Path, TempExtension);
+        BlockLocation? kept = null;
+
+        using (var source = OpenForReading(segment.Path))
+        using (var copy = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 0))
+        {
+            CopyPrefix(source, copy, cut.Offset);
+            if (keep > 0)
+            {
+                var (_, entries) = ParseBlock(ReadBlock(source, cut.Offset), cut.FirstPosition, previousHash, Describe(cut));
+                var (bytes, lastHash) = EncodeBlock(cut.Term, [.. entries.Take(keep).Select(e => e.Entry)], previousHash);
+                copy.Write(bytes);
+                kept = cut with { Count = keep, LastHash = lastHash };
+            }
+
+            DurableSync.Flush(copy);
+        }
+
+        AfterCutStep?.Invoke("copied " + Path.GetFileName(segment.Path));
+        File.Move(tempPath, segment.Path, overwrite: true);
+        DurableSync.FlushDirectory(_directory);
+        _blocks.RemoveRange(cutIndex, _blocks.Count - cutIndex);
+        if (kept is not null)
+        {
+            _blocks.Add(kept);
+        }
+
+        AfterCutStep?.Invoke("renamed " + Path.GetFileName(segment.Path));
+    }
+
+    private static void CopyPrefix(FileStream source, FileStream destination, long length)
+    {
+        source.Seek(0, SeekOrigin.Begin);
+        var buffer = new byte[64 * 1024];
+        var remaining = length;
+        while (remaining > 0)
+        {
+            var read = source.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
+            if (read == 0)
+            {
+                throw new LogCorruptedException($"{Path.GetFileName(source.Name)} ended while it was being copied.");
+            }
+
+            destination.Write(buffer, 0, read);
+            remaining -= read;
+        }
+    }
+
     private void Load()
     {
+        // A temp file is a cut that never reached its rename, so the old segment is still
+        // in place and the copy can be thrown away.
+        foreach (var temp in Directory.GetFiles(_directory, "*" + TempExtension).Where(f => f.EndsWith(TempExtension, StringComparison.Ordinal)))
+        {
+            File.Delete(temp);
+        }
+
         var files = Directory.GetFiles(_directory, "*" + SegmentExtension)
+            .Where(f => f.EndsWith(SegmentExtension, StringComparison.Ordinal))
             .OrderBy(Path.GetFileName, StringComparer.Ordinal)
             .ToList();
 
